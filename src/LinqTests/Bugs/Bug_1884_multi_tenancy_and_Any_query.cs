@@ -1,16 +1,26 @@
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Marten;
 using Marten.Testing.Harness;
+using Shouldly;
+using Xunit;
+
 namespace LinqTests.Bugs;
 
 public class Bug_1884_multi_tenancy_and_Any_query: BugIntegrationContext
 {
+    public class ComplexRole(string id)
+    {
+        public string Id { get; set; } = id;
+    }
+
     public class User
     {
         public string Id { get; set; }
         public string UserName { get; set; }
         public string[] Roles { get; set; }
+        public IReadOnlyCollection<ComplexRole> ComplexRoles { get; set; } = [];
     }
 
     public Bug_1884_multi_tenancy_and_Any_query()
@@ -19,6 +29,42 @@ public class Bug_1884_multi_tenancy_and_Any_query: BugIntegrationContext
         {
             x.Policies.AllDocumentsAreMultiTenanted();
         });
+    }
+
+    [Fact]
+    public async Task any_filter_does_not_isolate_tenant_When_not_in_same_expression_as_anytenant()
+    {
+        var store = theStore;
+
+        // Write some User documents to tenant "tenant1"
+        await using (var session = store.LightweightSession("tenant1"))
+        {
+            session.Store(new User { Id = "u1", UserName = "Bill", Roles = ["admin"], ComplexRoles = [new ComplexRole("admin")] });
+            session.Store(new User { Id = "u2", UserName = "Lindsey", Roles = [], ComplexRoles = [] });
+            await session.SaveChangesAsync();
+        }
+
+        // Write some User documents to tenant "tenant2"
+        await using (var session = store.LightweightSession("tenant2"))
+        {
+            session.Store(new User { Id = "u1", UserName = "Frank", Roles = [], ComplexRoles = [] });
+            session.Store(new User { Id = "u2", UserName = "Jill", Roles = ["admin", "user"], ComplexRoles = [new ComplexRole("admin"), new ComplexRole("user")] });
+            await session.SaveChangesAsync();
+        }
+
+        // When you query for data from the "tenant1" tenant,
+        // you should get data for all tenants
+        var validRoles = new List<string>() { "admin", "user" };
+
+        await using (var query = store.QuerySession("tenant1"))
+        {
+            var sql = query.Query<User>()
+                .Where(x => x.AnyTenant())
+                .Where(x => x.ComplexRoles.Any(cr => validRoles.Contains(cr.Id)))
+                .ToCommand().CommandText;
+
+            sql.ShouldNotContain("tenant_id");
+        }
     }
 
     [Fact]
@@ -48,10 +94,14 @@ public class Bug_1884_multi_tenancy_and_Any_query: BugIntegrationContext
 
         await using (var query = store.QuerySession("tenant1"))
         {
-            query.Query<User>()
+            var linq = query.Query<User>()
                 .Where(x => x.Roles.Any(_ => validRoles.Contains(_)) && x.AnyTenant())
                 .OrderBy(x => x.UserName)
-                .Select(x => x.UserName)
+                .Select(x => x.UserName);
+
+            linq.ToCommand().CommandText.ShouldNotContain("tenant_id");
+
+            linq
                 .ShouldHaveTheSameElementsAs("Bill", "Jill");
         }
     }
